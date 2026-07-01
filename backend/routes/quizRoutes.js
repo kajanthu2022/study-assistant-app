@@ -6,15 +6,25 @@ const {
   getQuizById,
   updateQuiz,
   deleteQuiz,
-  generateQuiz
+  generateQuiz,
+  validateAnswers
 } = require("../controllers/quizController");
 const { protect } = require("../middleware/authMiddleware");
+const {
+  validateCreateQuiz,
+  validateGenerateQuiz,
+  validateQuizId,
+  validatePagination
+} = require("../middleware/validationMiddleware");
 
-router.post("/", protect, createQuiz);
-router.get("/", protect, getQuizzes);
-router.get("/:id", protect, getQuizById);
-router.put("/:id", protect, updateQuiz);
-router.delete("/:id", protect, deleteQuiz);
-router.post("/generate/:noteId", protect, generateQuiz);
+router.post("/", protect, validateCreateQuiz, createQuiz);
+router.get("/", protect, validatePagination, getQuizzes);
+// ── Specific routes must come BEFORE generic :id routes ──────────────────
+router.post("/validate/:id", protect, validateQuizId, validateAnswers);
+router.post("/generate/:noteId", protect, validateGenerateQuiz, generateQuiz);
+// ── Generic :id routes come LAST ──────────────────────────────────────────
+router.get("/:id", protect, validateQuizId, getQuizById);
+router.put("/:id", protect, validateQuizId, updateQuiz);
+router.delete("/:id", protect, validateQuizId, deleteQuiz);
 
 module.exports = router;

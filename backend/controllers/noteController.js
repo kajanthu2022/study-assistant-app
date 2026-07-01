@@ -1,17 +1,62 @@
+// controllers/noteController.js
+// ─────────────────────────────────────────────────────────────────────────────
+// Handles CRUD for Notes and GridFS-backed PDF uploads.
+//
+// GridFS upload fix:
+//   The GridFSBucket 'finish' event does NOT pass a document argument.
+//   The file's ObjectId is available on the uploadStream itself as `uploadStream.id`.
+//   The previous code of `(doc) => { fileId = doc._id }` always set fileId to
+//   undefined — fixed below.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const mongoose = require("mongoose");
 const Note = require("../models/Note");
+const Quiz = require("../models/Quiz");
+const Flashcard = require("../models/Flashcard");
 const groq = require("../config/groqClient");
 const pdfParse = require("pdf-parse");
-const fs = require("fs");
+const { getNotesGridFS } = require("../config/gridfs");
+const aiService = require("../services/aiService");
 const { AppError } = require("../middleware/errorMiddleware");
 const { sendSuccess, sendCreated } = require("../utils/response");
 
 // ── Utility: wrap async route handlers ───────────────────────────────────────
-// Eliminates repetitive try/catch in every controller.
-// Usage: router.post("/", protect, asyncHandler(createNote))
 const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
-// ── CREATE note (typed) ───────────────────────────────────────────────────────
+// ── Helper: validate a MongoDB ObjectId string ────────────────────────────────
+const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
+
+// ── Helper: upload a buffer to the notesFiles GridFS bucket ──────────────────
+// Returns the new file's ObjectId.
+const uploadBufferToGridFS = (buffer, filename, contentType) => {
+  return new Promise((resolve, reject) => {
+    const bucket = getNotesGridFS();
+    const uploadStream = bucket.openUploadStream(filename, { contentType });
+
+    // FIX: 'finish' receives no arguments — the id lives on the stream itself.
+    uploadStream.on("finish", () => resolve(uploadStream.id));
+    uploadStream.on("error", (err) => {
+      reject(new AppError(`GridFS upload failed: ${err.message}`, 500));
+    });
+
+    uploadStream.end(buffer);
+  });
+};
+
+// ── Helper: delete a file from notesFiles GridFS bucket ──────────────────────
+// Silently logs but does not throw — a missing GridFS file should not block
+// the user from deleting the Note document.
+const deleteFileFromGridFS = async (fileId) => {
+  try {
+    const bucket = getNotesGridFS();
+    await bucket.delete(new mongoose.Types.ObjectId(fileId));
+  } catch (err) {
+    console.error("⚠️  Could not delete GridFS file:", err.message);
+  }
+};
+
+// ── CREATE note (typed text) ──────────────────────────────────────────────────
 const createNote = asyncHandler(async (req, res) => {
   const { title, subject, content } = req.body;
 
@@ -29,30 +74,25 @@ const createNote = asyncHandler(async (req, res) => {
   sendCreated(res, note, "Note created successfully");
 });
 
-// ── CREATE note from PDF ──────────────────────────────────────────────────────
+// ── CREATE note from PDF (GridFS storage) ────────────────────────────────────
 const createNoteFromPDF = asyncHandler(async (req, res) => {
-  // Multer places the uploaded file at req.file
   if (!req.file) {
     throw new AppError("No PDF file uploaded", 400);
   }
 
   const { title, subject } = req.body;
-  const filePath = req.file.path;
+  const fileBuffer = req.file.buffer;
 
+  // ── 1. Extract text from PDF ──────────────────────────────────────────────
   let extractedText;
   try {
-    const dataBuffer = fs.readFileSync(filePath);
-    const pdfData = await pdfParse(dataBuffer);
+    const pdfData = await pdfParse(fileBuffer);
     extractedText = pdfData.text.trim();
   } catch (parseError) {
-    // Clean up the uploaded file before throwing
-    fs.unlink(filePath, () => {});
-    throw new AppError("Failed to parse PDF — ensure the file is not encrypted or corrupted", 422);
-  } finally {
-    // Always delete the temp file, success or failure
-    if (fs.existsSync(filePath)) {
-      fs.unlink(filePath, () => {});
-    }
+    throw new AppError(
+      "Failed to parse PDF — ensure the file is not encrypted or corrupted",
+      422
+    );
   }
 
   if (!extractedText) {
@@ -62,11 +102,23 @@ const createNoteFromPDF = asyncHandler(async (req, res) => {
     );
   }
 
+  // ── 2. Stream buffer into notesFiles GridFS bucket ────────────────────────
+  const fileId = await uploadBufferToGridFS(
+    fileBuffer,
+    req.file.originalname,
+    req.file.mimetype
+  );
+
+  // ── 3. Persist note document with GridFS reference ────────────────────────
   const note = await Note.create({
-    title: title || req.file.originalname.replace(".pdf", ""),
+    title: title || req.file.originalname.replace(/\.pdf$/i, ""),
     subject: subject || "General",
     content: extractedText,
     userId: req.user.id,
+    fileId,                          // ObjectId returned by GridFS
+    fileName: req.file.originalname,
+    fileSize: req.file.size,
+    mimeType: req.file.mimetype,
   });
 
   sendCreated(res, note, "Note created from PDF successfully");
@@ -96,14 +148,65 @@ const updateNote = asyncHandler(async (req, res) => {
   sendSuccess(res, note, "Note updated successfully");
 });
 
-// ── DELETE note ───────────────────────────────────────────────────────────────
+// ── DELETE note (and associated file from GridFS) ────────────────────────────
 const deleteNote = asyncHandler(async (req, res) => {
   const note = await Note.findOneAndDelete({
     _id: req.params.id,
     userId: req.user.id,
   });
   if (!note) throw new AppError("Note not found", 404);
+
+  // Remove the PDF from GridFS — non-blocking on error
+  if (note.fileId) {
+    await deleteFileFromGridFS(note.fileId);
+  }
+
   sendSuccess(res, null, "Note deleted successfully");
+});
+
+// ── STREAM / DOWNLOAD note PDF from GridFS ────────────────────────────────────
+// Ownership is enforced by querying with both _id AND userId.
+// Supports inline PDF viewing (Content-Disposition: inline) and download.
+const downloadNoteFile = asyncHandler(async (req, res) => {
+  const note = await Note.findOne({ _id: req.params.id, userId: req.user.id });
+  if (!note) throw new AppError("Note not found", 404);
+  if (!note.fileId) {
+    throw new AppError("This note does not have an associated file", 404);
+  }
+
+  // Guard: ensure fileId is a valid ObjectId before querying GridFS
+  if (!isValidObjectId(note.fileId)) {
+    throw new AppError("Invalid file reference stored on this note", 500);
+  }
+
+  const bucket = getNotesGridFS();
+  const readStream = bucket.openDownloadStream(
+    new mongoose.Types.ObjectId(note.fileId)
+  );
+
+  // Stream errors (file missing in GridFS, etc.)
+  readStream.on("error", (err) => {
+    console.error("GridFS read error:", err.message);
+    if (!res.headersSent) {
+      const isNotFound =
+        err.code === "ENOENT" ||
+        err.message?.toLowerCase().includes("not found") ||
+        err.name === "MongoGridFSError";
+      res
+        .status(isNotFound ? 404 : 500)
+        .json({ success: false, message: isNotFound ? "File not found in storage" : "Error reading file" });
+    }
+  });
+
+  // Allow the client to view the PDF inline (e.g. in a browser WebView)
+  // Change to 'attachment' if you always want a download prompt.
+  res.set("Content-Type", note.mimeType || "application/pdf");
+  res.set(
+    "Content-Disposition",
+    `inline; filename="${encodeURIComponent(note.fileName)}"`
+  );
+
+  readStream.pipe(res);
 });
 
 // ── AI SUMMARIZE ──────────────────────────────────────────────────────────────
@@ -148,6 +251,45 @@ const chatWithNote = asyncHandler(async (req, res) => {
   sendSuccess(res, { answer }, "Answer generated successfully");
 });
 
+// ── GENERATE quiz from note (via aiService) ──────────────────────────────────
+const generateQuizFromNote = asyncHandler(async (req, res) => {
+  const note = await Note.findOne({ _id: req.params.id, userId: req.user.id });
+  if (!note) throw new AppError("Note not found", 404);
+
+  const questions = await aiService.generateQuiz(note.content);
+  const quiz = await Quiz.create({
+    noteId: note._id,
+    userId: req.user.id,
+    questions,
+  });
+
+  note.generatedQuizIds.push(quiz._id);
+  await note.save();
+
+  sendCreated(res, quiz, "Quiz generated from note successfully");
+});
+
+// ── GENERATE flashcards from note (via aiService) ────────────────────────────
+const generateFlashcardsFromNote = asyncHandler(async (req, res) => {
+  const note = await Note.findOne({ _id: req.params.id, userId: req.user.id });
+  if (!note) throw new AppError("Note not found", 404);
+
+  const cards = await aiService.generateFlashcards(note.content);
+  const saved = await Flashcard.insertMany(
+    cards.map((c) => ({
+      term: c.term,
+      definition: c.definition,
+      noteId: note._id,
+      userId: req.user.id,
+    }))
+  );
+
+  note.generatedFlashcardIds.push(...saved.map((c) => c._id));
+  await note.save();
+
+  sendCreated(res, saved, "Flashcards generated from note successfully");
+});
+
 module.exports = {
   createNote,
   createNoteFromPDF,
@@ -155,6 +297,9 @@ module.exports = {
   getNoteById,
   updateNote,
   deleteNote,
+  downloadNoteFile,
   summarizeNote,
   chatWithNote,
+  generateQuizFromNote,
+  generateFlashcardsFromNote,
 };
